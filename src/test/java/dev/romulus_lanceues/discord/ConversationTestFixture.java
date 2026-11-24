@@ -100,6 +100,7 @@ final class ConversationTestFixture {
     @SuppressWarnings("unchecked")
     SlashCommandInteractionEvent slash(String name, String prompt) {
         SlashCommandInteractionEvent event = mock(SlashCommandInteractionEvent.class);
+        when(event.getJDA()).thenReturn(jda);
         when(event.getName()).thenReturn(name);
         when(event.getUser()).thenReturn(alice);
         when(event.getChannelType()).thenReturn(ChannelType.TEXT);

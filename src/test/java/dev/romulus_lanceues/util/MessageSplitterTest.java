@@ -11,6 +11,60 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class MessageSplitterTest {
 
+    @Test
+    void favorsBlankLinesOverLaterWindowsLineEndings() {
+        assertEquals(List.of("abcdefgh", "ijk\r\nlmnop"),
+                MessageSplitter.splitPreferParagraphs("abcdefgh\r\n \r\nijk\r\nlmnop", 17));
+    }
+
+    @Test
+    void keepsEmojiIntactWhenAnEmbedChunkNeedsAHardBreak() {
+        assertEquals(List.of("abc", "🌧de"), MessageSplitter.splitPreferParagraphs("abc🌧de", 4));
+    }
+
+    @Test
+    void movesAFencedBlockToTheNextCardWhenItFitsWhole() {
+        String prose = "Introduction ".repeat(4).stripTrailing();
+        String block = "```java\n    int n = 1;\n```";
+
+        assertEquals(List.of(prose, block),
+                MessageSplitter.splitPreferParagraphs(prose + "\n\n" + block, 65));
+    }
+
+    @Test
+    void reopensLongCodeBlocksWithTheSameLanguageAndIndentation() {
+        String opening = "```java\n";
+        String line = "    int value = 0;\n";
+        String block = opening + line.repeat(230) + "```";
+
+        List<String> chunks = MessageSplitter.splitPreferParagraphs(block, 4096);
+
+        assertEquals(List.of(opening + line.repeat(214) + "```",
+                opening + line.repeat(16) + "```"), chunks);
+        assertTrue(chunks.stream().allMatch(chunk -> chunk.length() <= 4096));
+    }
+
+    @Test
+    void putsTheTruncationNoticeOutsideTheFinalCodeFence() {
+        String opening = "```python\n";
+        String line = "    print('hello')\n";
+        List<String> chunks = MessageSplitter.splitPreferParagraphs(opening + line.repeat(20) + "```", 80);
+
+        assertEquals(3, chunks.size());
+        assertEquals(opening + line.repeat(3) + "```", chunks.getFirst());
+        assertEquals(opening + line.repeat(2) + "```\n" + MessageSplitter.TRUNCATION_SUFFIX, chunks.getLast());
+        assertTrue(chunks.stream().allMatch(chunk -> chunk.length() <= 80));
+    }
+
+    @Test
+    void keepsLongLinesWithinTheLimitWithoutSplittingEmoji() {
+        String opening = "```txt\n";
+        String content = "x".repeat(19) + "🌧" + "y".repeat(3);
+
+        assertEquals(List.of(opening + "x".repeat(19) + "\n```", opening + "🌧yyy\n```"),
+                MessageSplitter.splitPreferParagraphs(opening + content + "\n```", 31));
+    }
+
     @ParameterizedTest
     @NullAndEmptySource
     @DisplayName("Returns empty list for null or empty input")

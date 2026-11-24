@@ -1,9 +1,13 @@
 package dev.romulus_lanceues.discord.commands;
 
 import dev.romulus_lanceues.ai.ChatService;
+import dev.romulus_lanceues.ai.ChatServiceException;
 import dev.romulus_lanceues.util.RateLimiter;
+import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
@@ -17,9 +21,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatcher;
 
 import java.time.Duration;
 import java.time.Clock;
@@ -28,6 +34,7 @@ import java.time.ZoneOffset;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.function.Consumer;
@@ -35,6 +42,7 @@ import java.util.function.Consumer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -42,6 +50,8 @@ import static org.mockito.Mockito.*;
 
 class AskCommandTest {
 
+    private static final String AVATAR_URL = "https://cdn.discordapp.com/embed/avatars/0.png";
+    private static final String THREE_PART_ANSWER = "x".repeat(8192 + 500);
     private ChatService chatService;
     private RateLimiter rateLimiter;
     private AskCommand command;
@@ -70,18 +80,19 @@ class AskCommandTest {
 
         when(event.getUser()).thenReturn(user);
         when(user.getIdLong()).thenReturn(12345L);
+        stubCloudAvatar(event);
 
-        when(event.reply(anyString())).thenReturn(replyAction);
+        when(event.replyEmbeds(any(MessageEmbed.class))).thenReturn(replyAction);
         when(replyAction.setEphemeral(anyBoolean())).thenReturn(replyAction);
 
         when(event.deferReply()).thenReturn(deferAction);
 
         when(event.getHook()).thenReturn(hook);
-        when(hook.editOriginal(anyString())).thenReturn(editAction);
+        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenReturn(editAction);
         when(editAction.setAllowedMentions(any())).thenReturn(editAction);
         when(editAction.submit()).thenReturn(CompletableFuture.completedFuture(mock(Message.class)));
 
-        when(hook.sendMessage(anyString())).thenReturn(createAction);
+        when(hook.sendMessageEmbeds(any(MessageEmbed.class))).thenReturn(createAction);
         when(createAction.setAllowedMentions(any())).thenReturn(createAction);
         when(createAction.submit()).thenReturn(CompletableFuture.completedFuture(mock(Message.class)));
 
@@ -122,7 +133,7 @@ class AskCommandTest {
 
         command.handle(event);
 
-        verify(event).reply("Please provide a non-empty prompt.");
+        verify(event).replyEmbeds(argThat(embed(0xF59E0B, "Prompt required", "Please provide a non-empty prompt.")));
         verify(replyAction).setEphemeral(true);
         verify(replyAction).queue();
         verify(event, never()).deferReply();
@@ -136,7 +147,7 @@ class AskCommandTest {
 
         command.handle(event);
 
-        verify(event).reply("Please provide a non-empty prompt.");
+        verify(event).replyEmbeds(argThat(embed(0xF59E0B, "Prompt required", "Please provide a non-empty prompt.")));
         verify(replyAction).setEphemeral(true);
         verify(replyAction).queue();
         verify(event, never()).deferReply();
@@ -154,7 +165,8 @@ class AskCommandTest {
 
         command.handle(event);
 
-        verify(event).reply("⏳ Please wait 4 seconds before asking another question.");
+        verify(event).replyEmbeds(argThat(embed(0xF59E0B, "Try again shortly",
+                "Please wait 4 seconds before asking another question.")));
         verify(replyAction).setEphemeral(true);
         verify(replyAction).queue();
         verify(event, never()).deferReply();
@@ -162,23 +174,31 @@ class AskCommandTest {
     }
 
     @Test
-    @DisplayName("Defers reply and edits original with answer under 2000 characters")
+    @DisplayName("Shows a title and avatar on a single card, even for answers over 2000 characters")
     void defersAndEditsOriginalOnSingleChunk() {
         OptionMapping promptOption = mock(OptionMapping.class);
         when(promptOption.getAsString()).thenReturn("What is Java?");
         when(event.getOption("prompt")).thenReturn(promptOption);
 
-        when(chatService.ask("What is Java?"))
-                .thenReturn(CompletableFuture.completedFuture("Java is an object-oriented programming language."));
+        String response = "Java is an object-oriented programming language.\n\n**Details**\n" + "x".repeat(2500);
+        when(chatService.ask("What is Java?")).thenReturn(CompletableFuture.completedFuture(response));
 
         command.handle(event);
 
         verify(event.deferReply()).queue();
         verify(chatService).ask("What is Java?");
-        verify(hook).editOriginal("Java is an object-oriented programming language.");
+        ArgumentCaptor<MessageEmbed> sent = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(hook).editOriginalEmbeds(sent.capture());
+        MessageEmbed card = sent.getValue();
+        assertEquals(0x38BDF8, card.getColorRaw());
+        assertEquals("What is Java?", card.getTitle());
+        assertEquals("Cloud", card.getAuthor().getName());
+        assertEquals(AVATAR_URL, card.getAuthor().getIconUrl());
+        assertEquals(response, card.getDescription());
+        assertNull(card.getFooter());
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).submit();
-        verify(hook, never()).sendMessage(anyString());
+        verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @Test
@@ -188,8 +208,8 @@ class AskCommandTest {
         when(promptOption.getAsString()).thenReturn("Explain quantum mechanics");
         when(event.getOption("prompt")).thenReturn(promptOption);
 
-        String chunk1 = "A".repeat(1500);
-        String chunk2 = "B".repeat(1000);
+        String chunk1 = "A".repeat(2500);
+        String chunk2 = "B".repeat(800) + "\n" + "C".repeat(1000);
         String fullResponse = chunk1 + "\n\n" + chunk2;
 
         when(chatService.ask(anyString()))
@@ -198,18 +218,34 @@ class AskCommandTest {
         command.handle(event);
 
         verify(event.deferReply()).queue();
-        ArgumentCaptor<String> editCaptor = ArgumentCaptor.forClass(String.class);
-        verify(hook).editOriginal(editCaptor.capture());
+        ArgumentCaptor<MessageEmbed> first = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(hook).editOriginalEmbeds(first.capture());
+        assertEquals(chunk1, first.getValue().getDescription());
+        assertEquals("Part 1 of 2", first.getValue().getFooter().getText());
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).submit();
 
-        ArgumentCaptor<String> sendCaptor = ArgumentCaptor.forClass(String.class);
-        verify(hook).sendMessage(sendCaptor.capture());
+        ArgumentCaptor<MessageEmbed> continued = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(hook).sendMessageEmbeds(continued.capture());
+        assertEquals(0x38BDF8, continued.getValue().getColorRaw());
+        assertEquals("Continued", continued.getValue().getTitle());
+        assertEquals(chunk2, continued.getValue().getDescription());
+        assertEquals("Part 2 of 2", continued.getValue().getFooter().getText());
+        assertNull(continued.getValue().getAuthor());
         verify(createAction).setAllowedMentions(Collections.emptyList());
         verify(createAction).submit();
+    }
 
-        assertEquals(chunk1, editCaptor.getValue());
-        assertEquals(chunk2, sendCaptor.getValue());
+    @Test
+    void shortensMultilineTitlesWithoutSplittingEmojiOrChangingTheAiPrompt() {
+        String prompt = "Explain\n\t" + "🌧".repeat(100);
+        prompt(prompt);
+        when(chatService.ask(prompt)).thenReturn(CompletableFuture.completedFuture("Answer"));
+
+        command.handle(event);
+
+        verify(chatService).ask(prompt);
+        verify(hook).editOriginalEmbeds(argThat(embed(0x38BDF8, "Explain " + "🌧".repeat(91) + "…", "Answer")));
     }
 
     @Test
@@ -225,9 +261,30 @@ class AskCommandTest {
         command.handle(event);
 
         verify(event.deferReply()).queue();
-        verify(hook).editOriginal("I encountered an unexpected issue while generating a response. Please try again later.");
+        verify(hook).editOriginalEmbeds(argThat(generationError()));
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).queue(any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', textBlock = """
+            TIMEOUT          | The generation request timed out | Please try again.
+            RATE_LIMITED     | Try again shortly                | I'm receiving too many requests right now. Please wait a moment and try again.
+            PROVIDER_FAILURE | Couldn’t complete the request   | Please try again later.
+            """)
+    void rendersWrappedServiceFailuresWithSharedProviderColor(ChatServiceException.Kind kind, String title, String message) {
+        prompt("Question");
+        var serviceFailure = new ChatServiceException(kind, "Technical details", new RuntimeException("Internal cause"));
+        when(chatService.ask("Question"))
+                .thenReturn(CompletableFuture.failedFuture(new CompletionException(serviceFailure)));
+
+        command.handle(event);
+
+        verify(deferAction).queue();
+        verify(hook).editOriginalEmbeds(argThat(embed(0xA855F7, title, message)));
+        verify(editAction).setAllowedMentions(Collections.emptyList());
+        verify(editAction).queue(any(), any());
+        verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @ParameterizedTest
@@ -245,7 +302,7 @@ class AskCommandTest {
         command.handle(event);
 
         verify(event.deferReply()).queue();
-        verify(hook).editOriginal("I encountered an unexpected issue while generating a response. Please try again later.");
+        verify(hook).editOriginalEmbeds(argThat(generationError()));
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).queue(any(), any());
     }
@@ -258,17 +315,17 @@ class AskCommandTest {
         assertDoesNotThrow(() -> command.handle(event));
 
         verify(deferAction).queue();
-        verify(hook).editOriginal(AskCommand.GENERATION_FAILED);
+        verify(hook).editOriginalEmbeds(argThat(generationError()));
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).queue(any(), any());
         verify(editAction, never()).submit();
-        verify(hook, never()).sendMessage(anyString());
+        verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @Test
     void waitsForOriginalEditAndEachFollowupBeforeSubmittingTheNextChunk() {
         prompt("Long question");
-        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture("x".repeat(4500)));
+        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture(THREE_PART_ANSWER));
         CompletableFuture<Message> first = new CompletableFuture<>();
         CompletableFuture<Message> second = new CompletableFuture<>();
         CompletableFuture<Message> third = new CompletableFuture<>();
@@ -278,12 +335,12 @@ class AskCommandTest {
         command.handle(event);
 
         verify(editAction).submit();
-        verify(hook, never()).sendMessage(anyString());
+        verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
         first.complete(mock(Message.class));
-        verify(hook, times(1)).sendMessage("x".repeat(2000));
+        verify(hook, times(1)).sendMessageEmbeds(argThat(answer("x".repeat(4096))));
         verify(createAction, times(1)).submit();
         second.complete(mock(Message.class));
-        verify(hook).sendMessage("x".repeat(500));
+        verify(hook).sendMessageEmbeds(argThat(answer("x".repeat(500))));
         verify(createAction, times(2)).submit();
         third.complete(mock(Message.class));
         verify(editAction).setAllowedMentions(Collections.emptyList());
@@ -296,7 +353,7 @@ class AskCommandTest {
     @SuppressWarnings("unchecked")
     void failedDeliveryStopsRemainingChunksWithoutOverwritingDeliveredText(int failedIndex) {
         prompt("Long question");
-        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture("x".repeat(4500)));
+        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture(THREE_PART_ANSWER));
         List<CompletableFuture<Message>> deliveries = new ArrayList<>();
         for (int i = 0; i < 3; i++) deliveries.add(new CompletableFuture<>());
         when(editAction.submit()).thenReturn(deliveries.get(0));
@@ -306,9 +363,9 @@ class AskCommandTest {
         for (int i = 0; i < failedIndex; i++) deliveries.get(i).complete(mock(Message.class));
         deliveries.get(failedIndex).completeExceptionally(new IllegalStateException("Delivery failed"));
 
-        verify(hook, times(1)).editOriginal(anyString());
-        verify(hook, never()).editOriginal(AskCommand.GENERATION_FAILED);
-        verify(hook, times(failedIndex)).sendMessage(anyString());
+        verify(hook, times(1)).editOriginalEmbeds(any(MessageEmbed.class));
+        verify(hook, never()).editOriginalEmbeds(argThat(generationError()));
+        verify(hook, times(failedIndex)).sendMessageEmbeds(any(MessageEmbed.class));
         verify(createAction, times(failedIndex)).submit();
     }
 
@@ -316,20 +373,20 @@ class AskCommandTest {
     @ValueSource(strings = {"edit-creation", "edit-submission", "followup-creation", "followup-submission"})
     void synchronousDeliveryFailureDoesNotEscapeOrSendLaterChunks(String stage) {
         prompt("Long question");
-        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture("x".repeat(4500)));
+        when(chatService.ask(anyString())).thenReturn(CompletableFuture.completedFuture(THREE_PART_ANSWER));
         RuntimeException failure = new IllegalStateException("Delivery startup failed");
         switch (stage) {
-            case "edit-creation" -> when(hook.editOriginal("x".repeat(2000))).thenThrow(failure);
+            case "edit-creation" -> when(hook.editOriginalEmbeds(argThat(answer("x".repeat(4096))))).thenThrow(failure);
             case "edit-submission" -> when(editAction.submit()).thenThrow(failure);
-            case "followup-creation" -> when(hook.sendMessage(anyString())).thenThrow(failure);
+            case "followup-creation" -> when(hook.sendMessageEmbeds(any(MessageEmbed.class))).thenThrow(failure);
             case "followup-submission" -> when(createAction.submit()).thenThrow(failure);
         }
 
         assertDoesNotThrow(() -> command.handle(event));
 
-        verify(hook, never()).editOriginal(AskCommand.GENERATION_FAILED);
-        verify(hook, never()).sendMessage("x".repeat(500));
-        if (stage.startsWith("edit")) verify(hook, never()).sendMessage(anyString());
+        verify(hook, never()).editOriginalEmbeds(argThat(generationError()));
+        verify(hook, never()).sendMessageEmbeds(argThat(answer("x".repeat(500))));
+        if (stage.startsWith("edit")) verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @ParameterizedTest
@@ -339,7 +396,7 @@ class AskCommandTest {
         when(chatService.ask(anyString())).thenThrow(new IllegalStateException("Generation failed"));
         RuntimeException failure = new IllegalStateException("Notification unavailable");
         switch (stage) {
-            case "creation" -> when(hook.editOriginal(AskCommand.GENERATION_FAILED)).thenThrow(failure);
+            case "creation" -> when(hook.editOriginalEmbeds(argThat(generationError()))).thenThrow(failure);
             case "submission" -> doThrow(failure).when(editAction).queue(any(), any());
             case "callback" -> doAnswer(call -> {
                 call.<Consumer<Throwable>>getArgument(1).accept(failure);
@@ -349,8 +406,8 @@ class AskCommandTest {
 
         assertDoesNotThrow(() -> command.handle(event));
 
-        verify(hook, times(1)).editOriginal(AskCommand.GENERATION_FAILED);
-        verify(hook, never()).sendMessage(anyString());
+        verify(hook, times(1)).editOriginalEmbeds(argThat(generationError()));
+        verify(hook, never()).sendMessageEmbeds(any(MessageEmbed.class));
     }
 
     @Test
@@ -360,6 +417,7 @@ class AskCommandTest {
                 Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC)));
         prompt("First question");
         SlashCommandInteractionEvent otherEvent = mock(SlashCommandInteractionEvent.class);
+        stubCloudAvatar(otherEvent);
         User otherUser = mock(User.class);
         when(otherUser.getIdLong()).thenReturn(999L);
         when(otherEvent.getUser()).thenReturn(otherUser);
@@ -370,7 +428,7 @@ class AskCommandTest {
         InteractionHook otherHook = mock(InteractionHook.class);
         when(otherEvent.getHook()).thenReturn(otherHook);
         WebhookMessageEditAction<Message> otherEdit = mock(WebhookMessageEditAction.class, RETURNS_SELF);
-        when(otherHook.editOriginal(anyString())).thenReturn(otherEdit);
+        when(otherHook.editOriginalEmbeds(any(MessageEmbed.class))).thenReturn(otherEdit);
         when(otherEdit.submit()).thenReturn(CompletableFuture.completedFuture(mock(Message.class)));
         CompletableFuture<String> first = new CompletableFuture<>();
         CompletableFuture<String> second = new CompletableFuture<>();
@@ -381,15 +439,38 @@ class AskCommandTest {
         command.handle(otherEvent);
         verify(chatService).ask("First question");
         verify(chatService).ask("Second question");
-        verify(hook, never()).editOriginal(anyString());
-        verify(otherHook, never()).editOriginal(anyString());
+        verify(hook, never()).editOriginalEmbeds(any(MessageEmbed.class));
+        verify(otherHook, never()).editOriginalEmbeds(any(MessageEmbed.class));
         second.complete("Second answer");
-        verify(otherHook).editOriginal("Second answer");
-        verify(hook, never()).editOriginal(anyString());
+        verify(otherHook).editOriginalEmbeds(argThat(answer("Second answer")));
+        verify(hook, never()).editOriginalEmbeds(any(MessageEmbed.class));
         first.complete("First answer");
-        verify(hook).editOriginal("First answer");
-        verify(hook, never()).editOriginal("Second answer");
-        verify(otherHook, never()).editOriginal("First answer");
+        verify(hook).editOriginalEmbeds(argThat(answer("First answer")));
+        verify(hook, never()).editOriginalEmbeds(argThat(answer("Second answer")));
+        verify(otherHook, never()).editOriginalEmbeds(argThat(answer("First answer")));
+    }
+
+    private static ArgumentMatcher<MessageEmbed> answer(String description) {
+        return card -> card != null && card.getColorRaw() == 0x38BDF8 && description.equals(card.getDescription());
+    }
+
+    private static void stubCloudAvatar(SlashCommandInteractionEvent interaction) {
+        JDA jda = mock(JDA.class);
+        SelfUser cloud = mock(SelfUser.class);
+        when(interaction.getJDA()).thenReturn(jda);
+        when(jda.getSelfUser()).thenReturn(cloud);
+        when(cloud.getEffectiveAvatarUrl()).thenReturn(AVATAR_URL);
+    }
+
+    private static ArgumentMatcher<MessageEmbed> generationError() {
+        return embed(0xEF4444, "Couldn’t generate a reply", AskCommand.GENERATION_FAILED);
+    }
+
+    private static ArgumentMatcher<MessageEmbed> embed(int color, String title, String description) {
+        return card -> card != null
+                && card.getColorRaw() == color
+                && title.equals(card.getTitle())
+                && description.equals(card.getDescription());
     }
 
     private void prompt(String text) {

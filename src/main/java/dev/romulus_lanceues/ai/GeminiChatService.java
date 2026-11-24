@@ -2,6 +2,7 @@ package dev.romulus_lanceues.ai;
 
 import com.google.genai.Client;
 import com.google.genai.errors.ApiException;
+import com.google.genai.errors.GenAiIOException;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentConfig;
@@ -13,6 +14,7 @@ import dev.romulus_lanceues.memory.ConversationTurn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,8 +31,14 @@ public class GeminiChatService implements ChatService {
 
     static final String RATE_LIMIT_MESSAGE = "I'm receiving too many requests right now. Please wait a moment and try again.";
     static final String SAFETY_BLOCK_MESSAGE = "I'm unable to answer that because the response was flagged by safety guidelines.";
-    static final String TIMEOUT_MESSAGE = "Request timed out while waiting for Gemini to respond. Please try again.";
+    static final String TIMEOUT_MESSAGE = "The request timed out. Please try again.";
     static final String GENERIC_ERROR_MESSAGE = "I encountered an unexpected issue while generating a response. Please try again later.";
+
+    private static final String ASK_FORMAT_INSTRUCTION = """
+            Format the answer for a Discord embed. Lead with the direct answer. Keep simple answers brief.
+            For longer answers, separate paragraphs with blank lines and use short bold section labels,
+            bullet lists, or fenced code blocks when they improve readability. Keep code examples focused.
+            """;
 
     private final Client client;
     private final GeminiConfig config;
@@ -53,16 +61,42 @@ public class GeminiChatService implements ChatService {
                 .topP(config.topP())
                 .topK(config.topK())
                 .maxOutputTokens(config.maxOutputTokens())
-                .systemInstruction(Content.fromParts(Part.fromText(config.systemInstruction())))
+                .systemInstruction(Content.fromParts(Part.fromText(config.systemInstruction() + "\n\n" + ASK_FORMAT_INSTRUCTION)))
                 .build();
 
-        return client.async.models.generateContent(config.model(), prompt, genConfig)
+        // Capture synchronous SDK throws in the future as well.
+        return CompletableFuture.completedFuture(prompt)
+                .thenCompose(question -> client.async.models.generateContent(config.model(), question, genConfig))
                 .orTimeout(timeout.toSeconds(), TimeUnit.SECONDS)
-                .handle((response, throwable) -> {
-                    if (throwable != null) {
-                        return handleException(throwable);
+                .handle((response, failure) -> {
+                    if (failure == null) {
+                        return handleResponse(response);
                     }
-                    return handleResponse(response);
+
+                    Throwable cause = unwrap(failure);
+                    if (cause instanceof TimeoutException) {
+                        throw new ChatServiceException(ChatServiceException.Kind.TIMEOUT,
+                                "Gemini request exceeded the " + timeout.toSeconds() + "-second timeout", cause);
+                    }
+                    if (cause instanceof GenAiIOException transportFailure) {
+                        if (transportFailure.getCause() instanceof SocketTimeoutException) {
+                            throw new ChatServiceException(ChatServiceException.Kind.TIMEOUT,
+                                    "Gemini transport timed out", cause);
+                        }
+                        throw new ChatServiceException(ChatServiceException.Kind.PROVIDER_FAILURE,
+                                "Gemini request failed during transport", cause);
+                    }
+                    if (cause instanceof ApiException apiFailure) {
+                        ChatServiceException.Kind kind = isRateLimitFailure(apiFailure)
+                                ? ChatServiceException.Kind.RATE_LIMITED
+                                : ChatServiceException.Kind.PROVIDER_FAILURE;
+                        throw new ChatServiceException(kind, "Gemini API returned HTTP " + apiFailure.code(), cause);
+                    }
+                    if (cause instanceof IllegalArgumentException && isSafetyMessage(cause.getMessage())) {
+                        LOG.info("Gemini response was flagged by safety guidelines: {}", cause.getMessage());
+                        return SAFETY_BLOCK_MESSAGE;
+                    }
+                    throw new CompletionException(cause);
                 });
     }
 
@@ -171,16 +205,9 @@ public class GeminiChatService implements ChatService {
             return TIMEOUT_MESSAGE;
         }
 
-        if (cause instanceof ApiException apiEx) {
-            if (apiEx.code() == 429) {
-                LOG.warn("Gemini rate limit / quota exceeded (HTTP 429)");
-                return RATE_LIMIT_MESSAGE;
-            }
-            String message = apiEx.message();
-            if (message != null && isRateLimitMessage(message)) {
-                LOG.warn("Gemini quota/rate limit error: {}", message);
-                return RATE_LIMIT_MESSAGE;
-            }
+        if (cause instanceof ApiException apiFailure && isRateLimitFailure(apiFailure)) {
+            LOG.warn("Gemini quota or rate limit exceeded (HTTP {})", apiFailure.code());
+            return RATE_LIMIT_MESSAGE;
         }
 
         if (cause instanceof IllegalArgumentException && isSafetyMessage(cause.getMessage())) {
@@ -221,6 +248,11 @@ public class GeminiChatService implements ChatService {
                 || upper.contains("BLOCKLIST")
                 || upper.contains("PROHIBITED_CONTENT")
                 || upper.contains("SPII");
+    }
+
+    private boolean isRateLimitFailure(ApiException failure) {
+        String message = failure.message();
+        return failure.code() == 429 || (message != null && isRateLimitMessage(message));
     }
 
     private boolean isRateLimitMessage(String message) {
