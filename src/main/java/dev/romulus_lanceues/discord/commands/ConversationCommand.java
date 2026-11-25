@@ -1,16 +1,20 @@
 package dev.romulus_lanceues.discord.commands;
 
 import dev.romulus_lanceues.ai.ChatService;
+import dev.romulus_lanceues.discord.BotEmbeds;
 import dev.romulus_lanceues.discord.SlashCommandHandler;
 import dev.romulus_lanceues.discord.TypingIndicator;
 import dev.romulus_lanceues.memory.ConversationManager;
 import dev.romulus_lanceues.memory.ConversationSession;
 import dev.romulus_lanceues.memory.ConversationTurn;
-import dev.romulus_lanceues.util.MessageSplitter;
 import dev.romulus_lanceues.util.RateLimiter;
+import net.dv8tion.jda.api.EmbedBuilder;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
@@ -26,6 +30,11 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 
+import static dev.romulus_lanceues.discord.BotEmbeds.ANSWER_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.ERROR_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.WARNING_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.card;
+
 public class ConversationCommand implements SlashCommandHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConversationCommand.class);
@@ -35,8 +44,6 @@ public class ConversationCommand implements SlashCommandHandler {
     private static final String OPTION_INITIAL_PROMPT = "instructions";
     private static final String OPTION_THREAD_NAME = "thread_name";
 
-    // Discord message limit is 2000 characters. I truncate the preview to keep the total message well within bounds.
-    static final int MAX_PROMPT_PREVIEW_LENGTH = 1800;
     static final int MAX_THREAD_NAME_LENGTH = 90;
 
     private final RateLimiter rateLimiter;
@@ -67,7 +74,8 @@ public class ConversationCommand implements SlashCommandHandler {
     @Override
     public void handle(SlashCommandInteractionEvent event) {
         if(event.getChannelType() != ChannelType.TEXT) {
-            event.reply("Please start a conversation in a server text channel!")
+            event.replyEmbeds(card(WARNING_COLOR, "Server text channel required",
+                            "Please start a conversation in a server text channel!").build())
                     .setEphemeral(true)
                     .queue();
             return;
@@ -78,7 +86,7 @@ public class ConversationCommand implements SlashCommandHandler {
 
         //Configure initial prompt
         if (promptOption == null || promptOption.getAsString().strip().isEmpty()) {
-            event.reply("Please provide a non-empty prompt.")
+            event.replyEmbeds(card(WARNING_COLOR, "Prompt required", "Please provide a non-empty prompt.").build())
                     .setEphemeral(true)
                     .queue();
             return;
@@ -89,7 +97,8 @@ public class ConversationCommand implements SlashCommandHandler {
         String threadName = suppliedName.isBlank() ? "Cloud Conversation Thread" : suppliedName ;
 
         if(threadName.length() > MAX_THREAD_NAME_LENGTH) {
-            event.reply("Please provide a thread name within " + MAX_THREAD_NAME_LENGTH + " characters.")
+            event.replyEmbeds(card(WARNING_COLOR, "Thread name too long",
+                            "Please provide a thread name within " + MAX_THREAD_NAME_LENGTH + " characters.").build())
                     .setEphemeral(true)
                     .queue();
             return;
@@ -101,7 +110,8 @@ public class ConversationCommand implements SlashCommandHandler {
 
         if(cooldown.isPresent()){
             long remainingSeconds = Math.max(1, (long) Math.ceil(cooldown.get().toMillis() / 1000.0));
-            event.reply(String.format("Please wait %d seconds before asking another question.", remainingSeconds))
+            event.replyEmbeds(card(WARNING_COLOR, "Try again shortly",
+                            "Please wait %d seconds before asking another question.".formatted(remainingSeconds)).build())
                     .setEphemeral(true)
                     .queue();
             return;
@@ -113,7 +123,7 @@ public class ConversationCommand implements SlashCommandHandler {
                             .createThreadChannel(threadName)
                             .queue(thread -> {
                                 thread.addThreadMember(event.getUser()).queue( success -> {
-                                    hook.editOriginal("Your conversation has been created!" + thread.getAsMention()).queue();
+                                    editThreadReply(hook, thread, ANSWER_COLOR, "Your conversation has been created!");
 
 
                                     ConversationSession createdSession = registerConversation(thread.getIdLong(), promptOption.getAsString(), event.getUser().getName());
@@ -123,15 +133,14 @@ public class ConversationCommand implements SlashCommandHandler {
                                     try {
                                         typing.start();
                                         CompletableFuture<Void> workflow = chatService.reply(createdSession.getActiveTurns())
-                                                .thenCompose(result -> handleDeliveryAndRecord(result, thread, createdSession));
+                                                .thenCompose(result -> handleDeliveryAndRecord(
+                                                        result, thread, createdSession, event.getJDA().getSelfUser()));
 
                                         workflow.whenComplete((ignored, failure) -> {
                                             try{
                                                 if(failure != null) {
                                                     LOG.error("An error occurred while sending the response to the user", failure);
-                                                    hook.editOriginal("An error occurred while sending the response to the user")
-                                                            .setAllowedMentions(Collections.emptyList())
-                                                            .queue();
+                                                    reportAnswerFailure(hook, thread);
                                                 }
                                             } finally {
                                                 try {
@@ -145,9 +154,7 @@ public class ConversationCommand implements SlashCommandHandler {
                                     } catch (Exception e) {
                                         try{
                                             LOG.error("Failed to process the user after the conversation has been created!", e);
-                                            hook.editOriginal("An error occurred while sending the response to the user")
-                                                    .setAllowedMentions(Collections.emptyList())
-                                                    .queue();
+                                            reportAnswerFailure(hook, thread);
                                         }
                                         finally {
                                             try {
@@ -159,17 +166,34 @@ public class ConversationCommand implements SlashCommandHandler {
                                     }
 
                                 }, ignored -> {
-                                    hook.editOriginal("The thread was created, but I couldn't add you: "
-                                            + thread.getAsMention()).queue();
+                                    editThreadReply(hook, thread, ERROR_COLOR, "The thread was created, but I couldn't add you.");
                                     LOG.error(ignored.getMessage(), ignored);
                                 });
 
                             }, failure -> {
                                 LOG.error(failure.getMessage(), failure);
-                                hook.editOriginal("Opps, something went wrong!").queue();
+                                hook.editOriginalEmbeds(card(ERROR_COLOR, "Couldn't create the conversation",
+                                                "Please try again.").build())
+                                        .setAllowedMentions(Collections.emptyList())
+                                        .queue();
                             });
         });
 
+    }
+
+    private void reportAnswerFailure(InteractionHook hook, ThreadChannel thread) {
+        editThreadReply(hook, thread, ERROR_COLOR, "An error occurred while sending the response to the user");
+    }
+
+    private void editThreadReply(InteractionHook hook, ThreadChannel thread, int color, String description) {
+        MessageEmbed confirmation = new EmbedBuilder()
+                .setColor(color)
+                .setTitle("Open conversation", thread.getJumpUrl())
+                .setDescription(description)
+                .build();
+        hook.editOriginalEmbeds(confirmation)
+                .setAllowedMentions(Collections.emptyList())
+                .queue();
     }
 
     private ConversationSession registerConversation (long threadId, String initialPrompt, String initialAuthor){
@@ -185,38 +209,36 @@ public class ConversationCommand implements SlashCommandHandler {
         }
     }
 
-    private CompletableFuture<Void> handleDeliveryAndRecord(String result, ThreadChannel thread, ConversationSession session){
+    private CompletableFuture<Void> handleDeliveryAndRecord(String result, ThreadChannel thread,
+                                                            ConversationSession session, SelfUser cloud) {
         if (!canRespond(session)) return CompletableFuture.completedFuture(null);
 
-        List<String> chunks =  MessageSplitter.split(result, MAX_PROMPT_PREVIEW_LENGTH);
+        List<MessageEmbed> answers = BotEmbeds.conversationAnswers(result, cloud);
 
-        if (chunks.isEmpty()) {
+        if (answers.isEmpty()) {
             IllegalArgumentException failure = new IllegalArgumentException("The result is empty");
             LOG.error(failure.getMessage());
             return CompletableFuture.failedFuture(failure);
         }
 
-            CompletableFuture<?> delivery = CompletableFuture.completedFuture(null);
-
-            for (String chunk : chunks) {
-                delivery = delivery.thenCompose(ignored -> {
-                    synchronized (session) {
-                        if (!canRespond(session)) return CompletableFuture.completedFuture(null);
-                        return thread.sendMessage(chunk)
+        CompletableFuture<?> delivery = CompletableFuture.completedFuture(null);
+        for (MessageEmbed answer : answers) {
+            delivery = delivery.thenCompose(ignored -> {
+                synchronized (session) {
+                    if (!canRespond(session)) return CompletableFuture.completedFuture(null);
+                    return thread.sendMessageEmbeds(answer)
                             .setAllowedMentions(Collections.emptyList())
                             .setCheck(() -> canRespond(session))
                             .submit();
-                    }
-                });
-            }
-
-            return delivery.thenRun(() -> {
-                synchronized (session) {
-                    if (!canRespond(session)) return;
-                    String deliveredText = String.join("\n", chunks);
-                    conversationManager.insertSessionTurn(thread.getIdLong(), ConversationTurn.bot(deliveredText));
                 }
             });
+        }
 
+        return delivery.thenRun(() -> {
+            synchronized (session) {
+                if (!canRespond(session)) return;
+                conversationManager.insertSessionTurn(thread.getIdLong(), ConversationTurn.bot(BotEmbeds.deliveredText(answers)));
+            }
+        });
     }
 }

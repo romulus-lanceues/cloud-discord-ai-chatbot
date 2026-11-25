@@ -6,7 +6,10 @@ import dev.romulus_lanceues.memory.ConversationSession;
 import dev.romulus_lanceues.memory.ConversationTurn;
 import dev.romulus_lanceues.util.MessageSplitter;
 import dev.romulus_lanceues.util.RateLimiter;
+import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
@@ -51,7 +54,7 @@ import static org.mockito.Mockito.*;
 class ConversationCommandTest {
     private static final long USER_ID = 42L;
     private static final long THREAD_ID = 123L;
-    private static final String LINK = "<#123>";
+    private static final String LINK = "https://discord.com/channels/1/123";
     private static final String DELIVERY_ERROR = "An error occurred while sending the response to the user";
     private ConversationCommand command;
     private ConversationManager manager;
@@ -92,17 +95,22 @@ class ConversationCommandTest {
         command = new ConversationCommand(limiter, manager, chat, scheduler);
         event = mock(SlashCommandInteractionEvent.class);
         when(event.getChannelType()).thenReturn(ChannelType.TEXT);
+        JDA jda = mock(JDA.class);
+        SelfUser cloud = mock(SelfUser.class);
+        when(event.getJDA()).thenReturn(jda);
+        when(jda.getSelfUser()).thenReturn(cloud);
+        when(cloud.getEffectiveAvatarUrl()).thenReturn("https://cdn.discordapp.com/embed/avatars/0.png");
         user = mock(User.class);
         when(user.getIdLong()).thenReturn(USER_ID);
         when(user.getName()).thenReturn("Alice");
         when(event.getUser()).thenReturn(user);
         option("instructions", "  Answer in Spanish  ");
         reply = mock(ReplyCallbackAction.class, RETURNS_SELF);
-        when(event.reply(anyString())).thenReturn(reply);
+        when(event.replyEmbeds(any(MessageEmbed.class))).thenReturn(reply);
         defer = mock(ReplyCallbackAction.class);
         when(event.deferReply()).thenReturn(defer);
         hook = mock(InteractionHook.class);
-        when(hook.editOriginal(anyString())).thenReturn(mock(WebhookMessageEditAction.class, RETURNS_SELF));
+        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenReturn(mock(WebhookMessageEditAction.class, RETURNS_SELF));
         doAnswer(call -> {
             call.<Consumer<InteractionHook>>getArgument(0).accept(hook);
             return null;
@@ -121,7 +129,7 @@ class ConversationCommandTest {
             call.<Consumer<Void>>getArgument(0).accept(null);
             return null;
         }).when(typingAction).queue(any(), any());
-        when(thread.getAsMention()).thenReturn(LINK);
+        when(thread.getJumpUrl()).thenReturn(LINK);
         doAnswer(call -> {
             call.<Consumer<ThreadChannel>>getArgument(0).accept(thread);
             return null;
@@ -132,8 +140,8 @@ class ConversationCommandTest {
             call.<Consumer<Void>>getArgument(0).accept(null);
             return null;
         }).when(addition).queue(any(), any());
-        when(thread.sendMessage(anyString())).thenAnswer(call -> {
-            String text = call.getArgument(0);
+        when(thread.sendMessageEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
+            String text = call.<MessageEmbed>getArgument(0).getDescription();
             MessageCreateAction action = mock(MessageCreateAction.class, RETURNS_SELF);
             sendActions.add(action);
             when(action.submit()).thenAnswer(send -> {
@@ -175,7 +183,7 @@ class ConversationCommandTest {
     void rejectsUnsupportedChannelsBeforeStartingWork(ChannelType type) {
         when(event.getChannelType()).thenReturn(type);
         command.handle(event);
-        verify(event).reply("Please start a conversation in a server text channel!");
+        verify(event).replyEmbeds(description("Please start a conversation in a server text channel!"));
         assertRejectedBeforeWork();
     }
 
@@ -183,7 +191,7 @@ class ConversationCommandTest {
     void rejectsMissingInstructions() {
         when(event.getOption("instructions")).thenReturn(null);
         command.handle(event);
-        verify(event).reply("Please provide a non-empty prompt.");
+        verify(event).replyEmbeds(description("Please provide a non-empty prompt."));
         assertRejectedBeforeWork();
     }
 
@@ -192,7 +200,7 @@ class ConversationCommandTest {
     void rejectsBlankInstructionsWithoutConsumingCooldown(String text) {
         option("instructions", text);
         command.handle(event);
-        verify(event).reply("Please provide a non-empty prompt.");
+        verify(event).replyEmbeds(description("Please provide a non-empty prompt."));
         assertRejectedBeforeWork();
     }
 
@@ -216,7 +224,7 @@ class ConversationCommandTest {
     void rejectsLongThreadNameWithoutConsumingCooldown() {
         option("thread_name", "x".repeat(91));
         command.handle(event);
-        verify(event).reply("Please provide a thread name within 90 characters.");
+        verify(event).replyEmbeds(description("Please provide a thread name within 90 characters."));
         assertRejectedBeforeWork();
     }
 
@@ -224,7 +232,7 @@ class ConversationCommandTest {
     void cooldownRejectsBeforeDeferringOrCreatingThread() {
         when(limiter.checkCooldown(USER_ID)).thenReturn(Optional.of(Duration.ofMillis(1501)));
         command.handle(event);
-        verify(event).reply(contains("Please wait 2 seconds"));
+        verify(event).replyEmbeds(description("Please wait 2 seconds before asking another question."));
         verify(reply).setEphemeral(true);
         verify(event, never()).deferReply();
         verifyNoInteractions(parent, manager);
@@ -244,8 +252,14 @@ class ConversationCommandTest {
     void registersSessionAndSendsInitialReplyInsideThread() {
         command.handle(event);
         verify(thread).addThreadMember(user);
-        verify(hook).editOriginal(contains(LINK));
-        verify(event, never()).reply(anyString());
+        verify(hook).editOriginalEmbeds(argThat((MessageEmbed embed) -> embed != null
+                && LINK.equals(embed.getUrl()) && "Open conversation".equals(embed.getTitle())));
+        ArgumentCaptor<MessageEmbed> answer = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(thread).sendMessageEmbeds(answer.capture());
+        assertEquals(0x38BDF8, answer.getValue().getColorRaw());
+        assertEquals("Cloud", answer.getValue().getAuthor().getName());
+        assertEquals("https://cdn.discordapp.com/embed/avatars/0.png", answer.getValue().getAuthor().getIconUrl());;
+        verify(event, never()).replyEmbeds(any(MessageEmbed.class));
         assertEquals(1, chat.calls);
         assertEquals(1, chat.history.size());
         ConversationTurn initial = chat.history.getFirst();
@@ -258,7 +272,7 @@ class ConversationCommandTest {
         assertTrue(session().getTurns().getFirst().isBot());
         assertEquals("Hola", session().getTurns().getFirst().content());
         verify(manager).insertSessionTurn(eq(THREAD_ID), any(ConversationTurn.class));
-        verify(hook, never()).editOriginal(DELIVERY_ERROR);
+        verify(hook, never()).editOriginalEmbeds(description(DELIVERY_ERROR));
         verify(sendActions.getFirst()).setAllowedMentions(java.util.Collections.emptyList());
         assertGuardReleased();
     }
@@ -279,9 +293,9 @@ class ConversationCommandTest {
 
     @Test
     void sendsSequentiallyAndRecordsOnceOnlyAfterFinalAcknowledgment() {
-        String result = "a".repeat(2000) + "b".repeat(2000) + "c".repeat(10);
+        String result = "a".repeat(4096) + "b".repeat(4096) + "c".repeat(10);
         chat.response = CompletableFuture.completedFuture(result);
-        List<String> chunks = MessageSplitter.split(result, ConversationCommand.MAX_PROMPT_PREVIEW_LENGTH);
+        List<String> chunks = List.of("a".repeat(4096), "b".repeat(4096), "c".repeat(10));
         for (int i = 0; i < 3; i++) sendResults.add(new CompletableFuture<>());
         command.handle(event);
         assertEquals(List.of(chunks.get(0)), submitted);
@@ -293,6 +307,10 @@ class ConversationCommandTest {
         assertGuardHeld();
         sendResults.get(1).complete(mock(Message.class));
         assertEquals(chunks, submitted);
+        ArgumentCaptor<MessageEmbed> parts = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(thread, times(3)).sendMessageEmbeds(parts.capture());
+        assertEquals(List.of("Part 1 of 3", "Part 2 of 3", "Part 3 of 3"),
+                parts.getAllValues().stream().map(part -> part.getFooter().getText()).toList());
         assertTrue(session().getTurns().isEmpty());
         assertGuardHeld();
         sendResults.get(2).complete(mock(Message.class));
@@ -308,7 +326,7 @@ class ConversationCommandTest {
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2})
     void failedChunkSkipsLaterSendsAndMemoryUpdate(int failedIndex) {
-        chat.response = CompletableFuture.completedFuture("a".repeat(4010));
+        chat.response = CompletableFuture.completedFuture("a".repeat(8202));
         for (int i = 0; i < 3; i++) sendResults.add(new CompletableFuture<>());
         command.handle(event);
         for (int i = 0; i < failedIndex; i++) sendResults.get(i).complete(mock(Message.class));
@@ -317,13 +335,13 @@ class ConversationCommandTest {
         assertEquals(failedIndex + 1, submitted.size());
         assertTrue(session().getTurns().isEmpty());
         verify(manager, never()).insertSessionTurn(anyLong(), any());
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertGuardReleased();
     }
 
     @Test
     void savesOnlyDeliveredTextWhenSplitterTruncatesResponse() {
-        String result = "x".repeat(7000);
+        String result = "x".repeat(13000);
         chat.response = CompletableFuture.completedFuture(result);
         command.handle(event);
         assertEquals(3, submitted.size());
@@ -339,7 +357,7 @@ class ConversationCommandTest {
         command.handle(event);
         assertEquals(List.of("Hola"), submitted);
         assertTrue(session().getTurns().isEmpty());
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertGuardReleased();
     }
 
@@ -350,7 +368,7 @@ class ConversationCommandTest {
             return null;
         }).when(creation).queue(any(), any());
         command.handle(event);
-        verify(hook).editOriginal("Opps, something went wrong!");
+        verify(hook).editOriginalEmbeds(description("Please try again."));
         verifyNoInteractions(thread, manager);
         assertEquals(0, chat.calls);
     }
@@ -362,7 +380,8 @@ class ConversationCommandTest {
             return null;
         }).when(addition).queue(any(), any());
         command.handle(event);
-        verify(hook).editOriginal("The thread was created, but I couldn't add you: " + LINK);
+        verify(hook).editOriginalEmbeds(argThat((MessageEmbed embed) -> embed != null
+                && LINK.equals(embed.getUrl()) && "The thread was created, but I couldn't add you.".equals(embed.getDescription())));
         verifyNoInteractions(manager);
         assertEquals(0, chat.calls);
     }
@@ -386,7 +405,7 @@ class ConversationCommandTest {
     void synchronousGenerationStartupFailureReleasesGuard() {
         chat.startFailure = new IllegalStateException("Could not start generation");
         assertDoesNotThrow(() -> command.handle(event));
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertTrue(submitted.isEmpty());
         assertTrue(session().getTurns().isEmpty());
         assertGuardReleased();
@@ -411,9 +430,9 @@ class ConversationCommandTest {
         command.handle(event);
         assertGuardHeld();
         doThrow(new IllegalStateException("Notification unavailable"))
-                .when(hook).editOriginal(DELIVERY_ERROR);
+                .when(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertDoesNotThrow(() -> generated.completeExceptionally(new IllegalStateException("AI failed")));
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertGuardReleased();
     }
 
@@ -421,7 +440,7 @@ class ConversationCommandTest {
     void synchronousFailureNotificationThrowingStillReleasesGuard() {
         chat.startFailure = new IllegalStateException("Could not start generation");
         IllegalStateException notificationFailure = new IllegalStateException("Notification unavailable");
-        doThrow(notificationFailure).when(hook).editOriginal(DELIVERY_ERROR);
+        doThrow(notificationFailure).when(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         // The mocked JDA callback propagates the notification exception to the caller.
         assertSame(notificationFailure, assertThrows(IllegalStateException.class, () -> command.handle(event)));
         assertGuardReleased();
@@ -429,9 +448,9 @@ class ConversationCommandTest {
 
     @Test
     void synchronousSendStartupFailureReleasesGuard() {
-        doThrow(new IllegalStateException("Cannot create send action")).when(thread).sendMessage("Hola");
+        doThrow(new IllegalStateException("Cannot create send action")).when(thread).sendMessageEmbeds(description("Hola"));
         command.handle(event);
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertTrue(session().getTurns().isEmpty());
         assertGuardReleased();
     }
@@ -481,7 +500,7 @@ class ConversationCommandTest {
             case "recording" -> doThrow(failure).when(manager).insertSessionTurn(eq(THREAD_ID), any());
             case "notification" -> {
                 chat.response = CompletableFuture.failedFuture(failure);
-                doThrow(new IllegalStateException("Notification failed")).when(hook).editOriginal(DELIVERY_ERROR);
+                doThrow(new IllegalStateException("Notification failed")).when(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
             }
         }
 
@@ -513,7 +532,7 @@ class ConversationCommandTest {
 
         assertEquals(1, chat.calls);
         assertGuardHeld();
-        verify(hook, never()).editOriginal(DELIVERY_ERROR);
+        verify(hook, never()).editOriginalEmbeds(description(DELIVERY_ERROR));
         generated.complete("Answer");
         assertEquals(List.of("Answer"), submitted);
         verify(refreshTask).cancel(false);
@@ -526,7 +545,7 @@ class ConversationCommandTest {
                 .thenThrow(new java.util.concurrent.RejectedExecutionException("Scheduler stopped"));
         command.handle(event);
         assertEquals(List.of("Hola"), submitted);
-        verify(hook, never()).editOriginal(DELIVERY_ERROR);
+        verify(hook, never()).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertGuardReleased();
     }
 
@@ -564,7 +583,7 @@ class ConversationCommandTest {
 
         verify(thread, times(1)).sendTyping();
         verify(refreshTask, times(1)).cancel(false);
-        verify(thread, never()).sendMessage(anyString());
+        verify(thread, never()).sendMessageEmbeds(any(MessageEmbed.class));
         assertTrue(original.getTurns().isEmpty());
         assertTrue(original.tryAcquireLock());
         original.releaseLock();
@@ -601,7 +620,7 @@ class ConversationCommandTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void retirementDuringInitialDeliveryStopsLaterChunksAndTyping(boolean sendFails) {
-        chat.response = CompletableFuture.completedFuture("a".repeat(4010));
+        chat.response = CompletableFuture.completedFuture("a".repeat(8202));
         sendResults.add(new CompletableFuture<>());
         command.handle(event);
         ConversationSession original = session();
@@ -620,6 +639,10 @@ class ConversationCommandTest {
         original.releaseLock();
     }
 
+    private static MessageEmbed description(String text) {
+        return argThat((MessageEmbed embed) -> embed != null && text.equals(embed.getDescription()));
+    }
+
     private void assertGuardHeld() {
         assertFalse(session().tryAcquireLock(), "Initial response must retain its guard until work finishes");
     }
@@ -630,9 +653,9 @@ class ConversationCommandTest {
     }
 
     private void assertGenerationRejected() {
-        verify(hook).editOriginal(DELIVERY_ERROR);
+        verify(hook).editOriginalEmbeds(description(DELIVERY_ERROR));
         assertGuardReleased();
-        verify(event, never()).reply(anyString());
+        verify(event, never()).replyEmbeds(any(MessageEmbed.class));
         assertTrue(submitted.isEmpty());
         assertTrue(session().getTurns().isEmpty());
     }

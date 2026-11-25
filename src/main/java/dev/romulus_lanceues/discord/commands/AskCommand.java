@@ -5,7 +5,6 @@ import dev.romulus_lanceues.ai.ChatServiceException;
 import dev.romulus_lanceues.discord.SlashCommandHandler;
 import dev.romulus_lanceues.util.MessageSplitter;
 import dev.romulus_lanceues.util.RateLimiter;
-import net.dv8tion.jda.api.EmbedBuilder;
 import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
@@ -23,6 +22,11 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
+import static dev.romulus_lanceues.discord.BotEmbeds.ERROR_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.WARNING_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.answerCard;
+import static dev.romulus_lanceues.discord.BotEmbeds.card;
+
 public class AskCommand implements SlashCommandHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(AskCommand.class);
@@ -30,9 +34,6 @@ public class AskCommand implements SlashCommandHandler {
     private static final String NAME = "ask";
     private static final String DESCRIPTION = "Ask Cloud a question or prompt.";
     private static final String OPTION_PROMPT = "prompt";
-    private static final int ANSWER_COLOR = 0x38BDF8;
-    private static final int WARNING_COLOR = 0xF59E0B;
-    private static final int ERROR_COLOR = 0xEF4444;
     private static final int PROVIDER_ERROR_COLOR = 0xA855F7;
     private static final int MAX_QUESTION_TITLE_LENGTH = 100;
     static final String GENERATION_FAILED = "I encountered an unexpected issue while generating a response. Please try again later.";
@@ -137,14 +138,6 @@ public class AskCommand implements SlashCommandHandler {
         return title.substring(0, end).stripTrailing() + "…";
     }
 
-    private static EmbedBuilder answerCard(String title, String text, int part, int totalParts) {
-        EmbedBuilder card = new EmbedBuilder().setColor(ANSWER_COLOR).setTitle(title).setDescription(text);
-        if (totalParts > 1) {
-            card.setFooter("Part %d of %d".formatted(part, totalParts));
-        }
-        return card;
-    }
-
     private void reportGenerationFailure(SlashCommandInteractionEvent event, long userId, Throwable failure) {
         LOG.error("Failed to process /ask request for user {}", userId, failure);
         try {
@@ -174,10 +167,6 @@ public class AskCommand implements SlashCommandHandler {
     }
 
     private static MessageEmbed embed(int color, String title, String description) {
-        return new EmbedBuilder()
-                .setColor(color)
-                .setTitle(title)
-                .setDescription(description)
-                .build();
+        return card(color, title, description).build();
     }
 }

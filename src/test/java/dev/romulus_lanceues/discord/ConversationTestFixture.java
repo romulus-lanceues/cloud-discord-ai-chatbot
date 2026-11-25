@@ -9,6 +9,7 @@ import dev.romulus_lanceues.memory.ConversationTurn;
 import dev.romulus_lanceues.util.RateLimiter;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.Mentions;
 import net.dv8tion.jda.api.entities.MessageType;
 import net.dv8tion.jda.api.entities.SelfUser;
@@ -71,7 +72,7 @@ final class ConversationTestFixture {
         when(scheduler.scheduleWithFixedDelay(any(), eq(5L), eq(5L), eq(TimeUnit.SECONDS)))
                 .thenAnswer(call -> mock(ScheduledFuture.class));
         when(thread.getIdLong()).thenReturn(THREAD_ID);
-        when(thread.getAsMention()).thenReturn("<#123>");
+        when(thread.getJumpUrl()).thenReturn("https://discord.com/channels/1/123");
         when(threadChannel.getIdLong()).thenReturn(THREAD_ID);
         when(jda.getSelfUser()).thenReturn(cloud);
         when(cloud.getId()).thenReturn("99");
@@ -94,7 +95,7 @@ final class ConversationTestFixture {
             call.<Consumer<Void>>getArgument(0).accept(null);
             return null;
         }).when(typing).queue(any(), any());
-        when(thread.sendMessage(anyString())).thenAnswer(call -> sendAction(call.getArgument(0)));
+        when(thread.sendMessageEmbeds(any(MessageEmbed.class))).thenAnswer(call -> sendAction(call.<MessageEmbed>getArgument(0).getDescription()));
     }
 
     @SuppressWarnings("unchecked")
@@ -112,7 +113,7 @@ final class ConversationTestFixture {
         when(event.getOption(name.equals("ask") ? "prompt" : "instructions")).thenReturn(option);
         InteractionHook hook = mock(InteractionHook.class);
         when(event.getHook()).thenReturn(hook);
-        when(hook.editOriginal(anyString())).thenAnswer(call -> {
+        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
             WebhookMessageEditAction<Message> edit = mock(WebhookMessageEditAction.class, RETURNS_SELF);
             when(edit.submit()).thenReturn(CompletableFuture.completedFuture(mock(Message.class)));
             return edit;
@@ -123,7 +124,7 @@ final class ConversationTestFixture {
             call.<Consumer<InteractionHook>>getArgument(0).accept(hook);
             return null;
         }).when(defer).queue(any());
-        when(event.reply(anyString())).thenReturn(mock(ReplyCallbackAction.class, RETURNS_SELF));
+        when(event.replyEmbeds(any(MessageEmbed.class))).thenReturn(mock(ReplyCallbackAction.class, RETURNS_SELF));
         return event;
     }
 
@@ -143,7 +144,7 @@ final class ConversationTestFixture {
             when(referenced.getAuthor()).thenReturn(cloud);
             when(incoming.getReferencedMessage()).thenReturn(referenced);
         }
-        when(incoming.reply(anyString())).thenAnswer(call -> sendAction(call.getArgument(0)));
+        when(incoming.replyEmbeds(any(MessageEmbed.class))).thenAnswer(call -> sendAction(call.<MessageEmbed>getArgument(0).getDescription()));
         MessageReceivedEvent event = mock(MessageReceivedEvent.class);
         when(event.getAuthor()).thenReturn(author);
         when(event.getMessage()).thenReturn(incoming);

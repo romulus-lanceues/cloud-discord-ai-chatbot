@@ -4,9 +4,9 @@ import dev.romulus_lanceues.ai.ChatService;
 import dev.romulus_lanceues.memory.ConversationManager;
 import dev.romulus_lanceues.memory.ConversationSession;
 import dev.romulus_lanceues.memory.ConversationTurn;
-import dev.romulus_lanceues.util.MessageSplitter;
 import dev.romulus_lanceues.util.RateLimiter;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.MessageReference;
 import net.dv8tion.jda.api.entities.MessageType;
 import net.dv8tion.jda.api.entities.SelfUser;
@@ -24,6 +24,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+
+import static dev.romulus_lanceues.discord.BotEmbeds.ERROR_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.WARNING_COLOR;
+import static dev.romulus_lanceues.discord.BotEmbeds.card;
 
 public class ConversationListener extends ListenerAdapter {
 
@@ -151,20 +155,22 @@ public class ConversationListener extends ListenerAdapter {
                 .strip();
 
         if(messageContent.isBlank()){
-            replySafely(incomingMessage, session, "Hello, " + username + "! What would you like to ask?");
+            replySafely(incomingMessage, session, card(WARNING_COLOR, "Prompt required",
+                    "Hello, " + username + "! What would you like to ask?").build());
             return;
         }
 
         Optional<Duration> cooldown = rateLimiter.checkCooldown(incomingMessage.getAuthor().getIdLong());
         if (cooldown.isPresent()) {
             long remainingSeconds = Math.max(1, (long) Math.ceil(cooldown.get().toMillis() / 1000.0));
-            replySafely(incomingMessage, session,
-                    String.format("Please wait %d seconds before asking another question.", remainingSeconds));
+            replySafely(incomingMessage, session, card(WARNING_COLOR, "Try again shortly",
+                    "Please wait %d seconds before asking another question.".formatted(remainingSeconds)).build());
             return;
         }
 
         if (!session.tryAcquireLock()) {
-            replySafely(incomingMessage, session, "I'm already preparing a response. Please try again after I finish.");
+            replySafely(incomingMessage, session, card(WARNING_COLOR, "Cloud is preparing a reply",
+                    "I'm already preparing a response. Please try again after I finish.").build());
             return;
         }
 
@@ -195,7 +201,7 @@ public class ConversationListener extends ListenerAdapter {
                     .whenComplete((result, failure) -> {
                         if (failure != null) reportFailure(incomingMessage, session, GENERATION_FAILED, failure);
                     })
-                    .thenCompose(result -> deliverAndRecord(incomingMessage, session, result));
+                    .thenCompose(result -> deliverAndRecord(incomingMessage, session, result, cloud));
 
             // Each stage reports its own failure; cleanup must also run on success.
             workflow.whenComplete((ignored, failure) -> {
@@ -219,21 +225,22 @@ public class ConversationListener extends ListenerAdapter {
         }
     }
 
-    private CompletableFuture<Void> deliverAndRecord(Message incomingMessage, ConversationSession session, String result) {
+    private CompletableFuture<Void> deliverAndRecord(Message incomingMessage, ConversationSession session,
+                                                     String result, SelfUser cloud) {
         if (!canRespond(session)) return CompletableFuture.completedFuture(null);
-        List<String> chunks = MessageSplitter.split(result, 2000);
-        if (chunks.isEmpty()) {
+        List<MessageEmbed> answers = BotEmbeds.conversationAnswers(result, cloud);
+        if (answers.isEmpty()) {
             IllegalStateException failure = new IllegalStateException("The generated response was empty");
             reportFailure(incomingMessage, session, GENERATION_FAILED, failure);
             return CompletableFuture.failedFuture(failure);
         }
 
         CompletableFuture<?> delivery = CompletableFuture.completedFuture(null);
-        for (String chunk : chunks) {
+        for (MessageEmbed answer : answers) {
             delivery = delivery.thenCompose(ignored -> {
                 synchronized (session) {
                     if (!canRespond(session)) return CompletableFuture.completedFuture(null);
-                    return incomingMessage.reply(chunk)
+                    return incomingMessage.replyEmbeds(answer)
                             .mentionRepliedUser(false)
                             .setAllowedMentions(Collections.emptyList())
                             .setCheck(() -> canRespond(session))
@@ -248,8 +255,7 @@ public class ConversationListener extends ListenerAdapter {
             synchronized (session) {
                 if (!canRespond(session)) return;
                 try {
-                    String deliveredText = String.join("\n", chunks);
-                    conversationManager.insertSessionTurn(session.getThreadId(), ConversationTurn.bot(deliveredText));
+                    conversationManager.insertSessionTurn(session.getThreadId(), ConversationTurn.bot(BotEmbeds.deliveredText(answers)));
                 } catch (RuntimeException failure) {
                     reportFailure(incomingMessage, session, RECORDING_FAILED, failure);
                     throw failure;
@@ -267,14 +273,14 @@ public class ConversationListener extends ListenerAdapter {
 
     private void reportFailure(Message incomingMessage, ConversationSession session, String userMessage, Throwable failure) {
         LOG.error("Conversation operation failed in thread {}", incomingMessage.getChannel().getIdLong(), failure);
-        replySafely(incomingMessage, session, userMessage);
+        replySafely(incomingMessage, session, card(ERROR_COLOR, "Conversation error", userMessage).build());
     }
 
-    private void replySafely(Message incomingMessage, ConversationSession session, String text) {
+    private void replySafely(Message incomingMessage, ConversationSession session, MessageEmbed embed) {
         synchronized (session) {
             if (!canRespond(session)) return;
             try {
-                incomingMessage.reply(text)
+                incomingMessage.replyEmbeds(embed)
                         .mentionRepliedUser(false)
                         .setAllowedMentions(Collections.emptyList())
                         .setCheck(() -> canRespond(session))
