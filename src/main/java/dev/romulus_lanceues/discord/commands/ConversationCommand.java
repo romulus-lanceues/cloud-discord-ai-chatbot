@@ -19,6 +19,7 @@ import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
 import net.dv8tion.jda.api.interactions.commands.build.Commands;
 import net.dv8tion.jda.api.interactions.commands.build.SlashCommandData;
+import net.dv8tion.jda.api.requests.RestAction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -117,68 +118,86 @@ public class ConversationCommand implements SlashCommandHandler {
             return;
         }
 
-        //Create server thread
-        event.deferReply().queue( hook -> {
-            event.getChannel().asTextChannel()
-                            .createThreadChannel(threadName)
-                            .queue(thread -> {
-                                thread.addThreadMember(event.getUser()).queue( success -> {
-                                    editThreadReply(hook, thread, ANSWER_COLOR, "Your conversation has been created!");
+        String prompt = promptOption.getAsString();
+        event.deferReply().queue(hook -> createThread(event, hook, threadName, prompt));
+    }
 
+    private void createThread(SlashCommandInteractionEvent event, InteractionHook hook, String threadName, String prompt) {
+        RestAction<ThreadChannel> creation;
+        try {
+            // JDA can reject the action before it is queued, including when thread permissions are missing.
+            creation = event.getChannel().asTextChannel().createThreadChannel(threadName);
+        } catch (RuntimeException failure) {
+            reportThreadCreationFailure(hook, failure);
+            return;
+        }
+        creation.queue(thread -> addThreadMember(event, hook, thread, prompt),
+                failure -> reportThreadCreationFailure(hook, failure));
+    }
 
-                                    ConversationSession createdSession = registerConversation(thread.getIdLong(), promptOption.getAsString(), event.getUser().getName());
-                                    LOG.info("Conversation {} has been created!",createdSession);
+    private void addThreadMember(SlashCommandInteractionEvent event, InteractionHook hook, ThreadChannel thread, String prompt) {
+        RestAction<Void> addition;
+        try {
+            addition = thread.addThreadMember(event.getUser());
+        } catch (RuntimeException failure) {
+            reportThreadMemberFailure(hook, thread, failure);
+            return;
+        }
+        addition.queue(ignored -> startConversation(event, hook, thread, prompt),
+                failure -> reportThreadMemberFailure(hook, thread, failure));
+    }
 
-                                    TypingIndicator typing = new TypingIndicator(thread, conversationManager, createdSession, scheduler);
-                                    try {
-                                        typing.start();
-                                        CompletableFuture<Void> workflow = chatService.reply(createdSession.getActiveTurns())
-                                                .thenCompose(result -> handleDeliveryAndRecord(
-                                                        result, thread, createdSession, event.getJDA().getSelfUser()));
+    private void startConversation(SlashCommandInteractionEvent event, InteractionHook hook, ThreadChannel thread, String prompt) {
+        editThreadReply(hook, thread, ANSWER_COLOR, "Your conversation has been created!");
 
-                                        workflow.whenComplete((ignored, failure) -> {
-                                            try{
-                                                if(failure != null) {
-                                                    LOG.error("An error occurred while sending the response to the user", failure);
-                                                    reportAnswerFailure(hook, thread);
-                                                }
-                                            } finally {
-                                                try {
-                                                    typing.close();
-                                                } finally {
-                                                    createdSession.releaseLock();
-                                                }
-                                            }
+        ConversationSession createdSession = registerConversation(thread.getIdLong(), prompt, event.getUser().getName());
+        LOG.info("Conversation {} has been created!", createdSession);
 
-                                        });
-                                    } catch (Exception e) {
-                                        try{
-                                            LOG.error("Failed to process the user after the conversation has been created!", e);
-                                            reportAnswerFailure(hook, thread);
-                                        }
-                                        finally {
-                                            try {
-                                                typing.close();
-                                            } finally {
-                                                createdSession.releaseLock();
-                                            }
-                                        }
-                                    }
+        TypingIndicator typing = new TypingIndicator(thread, conversationManager, createdSession, scheduler);
+        try {
+            typing.start();
+            CompletableFuture<Void> workflow = chatService.reply(createdSession.getActiveTurns())
+                    .thenCompose(result -> handleDeliveryAndRecord(result, thread, createdSession, event.getJDA().getSelfUser()));
 
-                                }, ignored -> {
-                                    editThreadReply(hook, thread, ERROR_COLOR, "The thread was created, but I couldn't add you.");
-                                    LOG.error(ignored.getMessage(), ignored);
-                                });
+            workflow.whenComplete((ignored, failure) -> {
+                try {
+                    if (failure != null) {
+                        LOG.error("An error occurred while sending the response to the user", failure);
+                        reportAnswerFailure(hook, thread);
+                    }
+                } finally {
+                    try {
+                        typing.close();
+                    } finally {
+                        createdSession.releaseLock();
+                    }
+                }
+            });
+        } catch (Exception failure) {
+            try {
+                LOG.error("Failed to process the user after the conversation has been created!", failure);
+                reportAnswerFailure(hook, thread);
+            } finally {
+                try {
+                    typing.close();
+                } finally {
+                    createdSession.releaseLock();
+                }
+            }
+        }
+    }
 
-                            }, failure -> {
-                                LOG.error(failure.getMessage(), failure);
-                                hook.editOriginalEmbeds(card(ERROR_COLOR, "Couldn't create the conversation",
-                                                "Please try again.").build())
-                                        .setAllowedMentions(Collections.emptyList())
-                                        .queue();
-                            });
-        });
+    private void reportThreadCreationFailure(InteractionHook hook, Throwable failure) {
+        LOG.error("Could not create the conversation thread", failure);
+        hook.editOriginalEmbeds(card(ERROR_COLOR, "Couldn't create the conversation",
+                        "Please try again.").build())
+                .setAllowedMentions(Collections.emptyList())
+                .queue();
+    }
 
+    private void reportThreadMemberFailure(InteractionHook hook, ThreadChannel thread, Throwable failure) {
+        LOG.error("Could not add the user to the conversation thread", failure);
+        editThreadReply(hook, thread, ERROR_COLOR, "The thread was created, but I couldn't add you.");
     }
 
     private void reportAnswerFailure(InteractionHook hook, ThreadChannel thread) {

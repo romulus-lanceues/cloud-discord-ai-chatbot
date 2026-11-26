@@ -16,6 +16,7 @@ import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.entities.channel.concrete.ThreadChannel;
 import net.dv8tion.jda.api.entities.channel.unions.MessageChannelUnion;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
+import net.dv8tion.jda.api.exceptions.InsufficientPermissionException;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.OptionMapping;
 import net.dv8tion.jda.api.interactions.commands.OptionType;
@@ -361,24 +362,34 @@ class ConversationCommandTest {
         assertGuardReleased();
     }
 
-    @Test
-    void reportsThreadCreationFailureWithoutStartingConversation() {
-        doAnswer(call -> {
-            call.<Consumer<Throwable>>getArgument(1).accept(new IllegalStateException("Creation failed"));
-            return null;
-        }).when(creation).queue(any(), any());
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reportsThreadCreationFailureWithoutStartingConversation(boolean failsBeforeQueue) {
+        if (failsBeforeQueue) {
+            when(parent.createThreadChannel(anyString())).thenThrow(InsufficientPermissionException.class);
+        } else {
+            doAnswer(call -> {
+                call.<Consumer<Throwable>>getArgument(1).accept(new IllegalStateException("Creation failed"));
+                return null;
+            }).when(creation).queue(any(), any());
+        }
         command.handle(event);
         verify(hook).editOriginalEmbeds(description("Please try again."));
         verifyNoInteractions(thread, manager);
         assertEquals(0, chat.calls);
     }
 
-    @Test
-    void reportsMemberAdditionFailureWithExistingThreadLink() {
-        doAnswer(call -> {
-            call.<Consumer<Throwable>>getArgument(1).accept(new IllegalStateException("Addition failed"));
-            return null;
-        }).when(addition).queue(any(), any());
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reportsMemberAdditionFailureWithExistingThreadLink(boolean failsBeforeQueue) {
+        if (failsBeforeQueue) {
+            when(thread.addThreadMember(user)).thenThrow(InsufficientPermissionException.class);
+        } else {
+            doAnswer(call -> {
+                call.<Consumer<Throwable>>getArgument(1).accept(new IllegalStateException("Addition failed"));
+                return null;
+            }).when(addition).queue(any(), any());
+        }
         command.handle(event);
         verify(hook).editOriginalEmbeds(argThat((MessageEmbed embed) -> embed != null
                 && LINK.equals(embed.getUrl()) && "The thread was created, but I couldn't add you.".equals(embed.getDescription())));
