@@ -45,6 +45,18 @@ class MessageSplitterTest {
     }
 
     @Test
+    void keepsTheContinuationFenceWhenMovingTheNextCodeBlock() {
+        String opening = "```java\n";
+        String closing = "\n```";
+        String secondBlock = "```text\n" + "b".repeat(30) + closing;
+        String answer = opening + "a".repeat(60) + closing + "\n\n" + secondBlock;
+
+        assertEquals(List.of(opening + "a".repeat(38) + closing,
+                        opening + "a".repeat(22) + closing, secondBlock),
+                MessageSplitter.splitPreferParagraphs(answer, 50));
+    }
+
+    @Test
     void putsTheTruncationNoticeOutsideTheFinalCodeFence() {
         String opening = "```python\n";
         String line = "    print('hello')\n";

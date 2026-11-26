@@ -121,7 +121,7 @@ public final class MessageSplitter {
         }
         boolean fitsOnFreshCard = block.renderedLength() <= maxLength;
         if (start < block.start() && (end <= codeStart || (moveWholeBlocks && fitsOnFreshCard))) {
-            return new Chunk(text.substring(start, block.start()).stripTrailing(), block.start());
+            return new Chunk(prefix + text.substring(start, block.start()).stripTrailing(), block.start());
         }
         if (end <= codeStart) {
             return new Chunk("", start);
