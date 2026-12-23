@@ -7,8 +7,11 @@ import dev.romulus_lanceues.discord.commands.ConversationCommand;
 import dev.romulus_lanceues.memory.ConversationManager;
 import net.dv8tion.jda.api.entities.channel.ChannelType;
 import dev.romulus_lanceues.util.RateLimiter;
+import net.dv8tion.jda.api.JDA;
+import net.dv8tion.jda.api.entities.SelfUser;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent;
 import net.dv8tion.jda.api.interactions.InteractionHook;
 import net.dv8tion.jda.api.interactions.commands.Command;
@@ -160,6 +163,9 @@ class CommandRegistrationIntegrationTest {
     @DisplayName("Routes /ask command interaction through listener successfully")
     void routesAskCommandThroughListener() {
         when(event.getName()).thenReturn("ask");
+        JDA jda = mock(JDA.class);
+        when(event.getJDA()).thenReturn(jda);
+        when(jda.getSelfUser()).thenReturn(mock(SelfUser.class));
         OptionMapping promptOption = mock(OptionMapping.class);
         when(promptOption.getAsString()).thenReturn("What is Cloud?");
         when(event.getOption("prompt")).thenReturn(promptOption);
@@ -175,7 +181,7 @@ class CommandRegistrationIntegrationTest {
         InteractionHook hook = mock(InteractionHook.class);
         when(event.getHook()).thenReturn(hook);
         WebhookMessageEditAction editAction = mock(WebhookMessageEditAction.class);
-        when(hook.editOriginal(anyString())).thenReturn(editAction);
+        when(hook.editOriginalEmbeds(any(MessageEmbed.class))).thenReturn(editAction);
         when(editAction.setAllowedMentions(any())).thenReturn(editAction);
         when(editAction.submit()).thenReturn(CompletableFuture.completedFuture(mock(Message.class)));
 
@@ -186,7 +192,9 @@ class CommandRegistrationIntegrationTest {
 
         verify(event.deferReply()).queue();
         verify(chatService).ask("What is Cloud?");
-        verify(hook).editOriginal("Cloud is an AI assistant.");
+        ArgumentCaptor<MessageEmbed> answer = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(hook).editOriginalEmbeds(answer.capture());
+        assertEquals("Cloud is an AI assistant.", answer.getValue().getDescription());
         verify(editAction).setAllowedMentions(Collections.emptyList());
         verify(editAction).submit();
     }
@@ -200,7 +208,10 @@ class CommandRegistrationIntegrationTest {
 
         verify(fixture.parent).createThreadChannel("Cloud Conversation Thread");
         verify(fixture.thread).addThreadMember(conversation.getUser());
-        verify(conversation.getHook()).editOriginal("Your conversation has been created!<#123>");
+        ArgumentCaptor<MessageEmbed> confirmation = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(conversation.getHook()).editOriginalEmbeds(confirmation.capture());
+        assertEquals("Your conversation has been created!", confirmation.getValue().getDescription());
+        assertEquals("https://discord.com/channels/1/123", confirmation.getValue().getUrl());
         assertEquals(1, fixture.chat.contexts.size());
         var initial = fixture.chat.contexts.getFirst().getFirst();
         assertEquals("Alice", initial.speaker());
@@ -219,17 +230,18 @@ class CommandRegistrationIntegrationTest {
     @ValueSource(strings = {"ask", "conversation"})
     void commandsShareTheSameUsersCooldown(String firstCommand) {
         ConversationTestFixture fixture = new ConversationTestFixture();
-        fixture.commands.onSlashCommandInteraction(fixture.slash(firstCommand, "First request"));
+        var first = fixture.slash(firstCommand, "First request");
+        fixture.commands.onSlashCommandInteraction(first);
         String secondCommand = firstCommand.equals("ask") ? "conversation" : "ask";
         var blocked = fixture.slash(secondCommand, "Second request");
         ReplyCallbackAction denied = mock(ReplyCallbackAction.class, RETURNS_SELF);
-        when(blocked.reply(anyString())).thenReturn(denied);
+        when(blocked.replyEmbeds(any(MessageEmbed.class))).thenReturn(denied);
 
         fixture.commands.onSlashCommandInteraction(blocked);
 
-        ArgumentCaptor<String> notice = ArgumentCaptor.forClass(String.class);
-        verify(blocked).reply(notice.capture());
-        assertTrue(notice.getValue().contains("Please wait 5 seconds"));
+        ArgumentCaptor<MessageEmbed> notice = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(blocked).replyEmbeds(notice.capture());
+        assertTrue(notice.getValue().getDescription().contains("Please wait 5 seconds"));
         verify(denied).setEphemeral(true);
         verify(denied).queue();
         verify(blocked, never()).deferReply();
@@ -250,13 +262,15 @@ class CommandRegistrationIntegrationTest {
         OptionMapping promptOption = mock(OptionMapping.class);
         when(promptOption.getAsString()).thenReturn("   ");
         when(event.getOption("instructions")).thenReturn(promptOption);
+        when(event.replyEmbeds(any(MessageEmbed.class))).thenReturn(replyAction);
 
         listener.onSlashCommandInteraction(event);
 
-        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
-        verify(event).reply(captor.capture());
+        ArgumentCaptor<MessageEmbed> captor = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(event).replyEmbeds(captor.capture());
         verify(replyAction).queue();
-        assertEquals("Please provide a non-empty prompt.", captor.getValue());
+        assertEquals("Please provide a non-empty prompt.", captor.getValue().getDescription());
+        assertEquals(0xF59E0B, captor.getValue().getColorRaw());
         verify(replyAction).setEphemeral(true);
         verifyNoInteractions(chatService, rateLimiter);
     }
@@ -299,10 +313,13 @@ class CommandRegistrationIntegrationTest {
         when(event.getUser()).thenReturn(user);
         when(user.getIdLong()).thenReturn(54321L);
         when(rateLimiter.checkCooldown(54321L)).thenReturn(Optional.of(java.time.Duration.ofSeconds(3)));
+        when(event.replyEmbeds(any(MessageEmbed.class))).thenReturn(replyAction);
 
         listener.onSlashCommandInteraction(event);
 
-        verify(event).reply("⏳ Please wait 3 seconds before asking another question.");
+        ArgumentCaptor<MessageEmbed> warning = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(event).replyEmbeds(warning.capture());
+        assertEquals("Please wait 3 seconds before asking another question.", warning.getValue().getDescription());
         verify(replyAction).setEphemeral(true);
         verify(replyAction).queue();
         verify(event, never()).deferReply();

@@ -3,6 +3,7 @@ package dev.romulus_lanceues.ai;
 import com.google.genai.AsyncModels;
 import com.google.genai.Client;
 import com.google.genai.errors.ApiException;
+import com.google.genai.errors.GenAiIOException;
 import com.google.genai.types.Content;
 import com.google.genai.types.FinishReason;
 import com.google.genai.types.GenerateContentConfig;
@@ -15,10 +16,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -81,6 +85,12 @@ class GeminiChatServiceTest {
 
         String result = chatService.ask("Hi").join();
         assertEquals("Hello! This is Cloud.", result);
+        ArgumentCaptor<GenerateContentConfig> settings = ArgumentCaptor.forClass(GenerateContentConfig.class);
+        verify(asyncModels).generateContent(eq(config.model()), eq("Hi"), settings.capture());
+        String instruction = settings.getValue().systemInstruction().orElseThrow().parts().orElseThrow()
+                .getFirst().text().orElseThrow();
+        assertTrue(instruction.startsWith(config.systemInstruction() + "\n\n"));
+        assertTrue(instruction.contains("Lead with the direct answer"));
     }
 
     @Test
@@ -252,7 +262,7 @@ class GeminiChatServiceTest {
     }
 
     @Test
-    @DisplayName("Returns rate limit friendly message when 429 ApiException occurs")
+    @DisplayName("Classifies HTTP 429 as a rate limit and preserves its cause")
     void handlesRateLimitException() {
         ApiException apiException = new ApiException(429, "RESOURCE_EXHAUSTED", "Quota exceeded");
         CompletableFuture<GenerateContentResponse> failedFuture = CompletableFuture.failedFuture(apiException);
@@ -260,32 +270,59 @@ class GeminiChatServiceTest {
         when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
                 .thenReturn(failedFuture);
 
-        String result = chatService.ask("Any prompt").join();
-        assertEquals("I'm receiving too many requests right now. Please wait a moment and try again.", result);
+        assertAskFailure("Any prompt", ChatServiceException.Kind.RATE_LIMITED, apiException);
     }
 
     @Test
-    @DisplayName("Returns timeout friendly message when request times out")
+    @DisplayName("Classifies a wrapped timeout and preserves the configured duration")
     void handlesTimeoutException() {
-        CompletableFuture<GenerateContentResponse> failedFuture = CompletableFuture.failedFuture(new TimeoutException("Timed out"));
+        TimeoutException timeout = new TimeoutException("Timed out");
+        CompletableFuture<GenerateContentResponse> failedFuture = CompletableFuture.failedFuture(new CompletionException(timeout));
 
         when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
                 .thenReturn(failedFuture);
 
-        String result = chatService.ask("Slow prompt").join();
-        assertEquals("Request timed out while waiting for Gemini to respond. Please try again.", result);
+        ChatServiceException failure = assertAskFailure("Slow prompt", ChatServiceException.Kind.TIMEOUT, timeout);
+        assertEquals("Gemini request exceeded the 5-second timeout", failure.getMessage());
     }
 
     @Test
-    @DisplayName("Returns generic error friendly message on unexpected exception")
+    void classifiesSdkSocketTimeoutAsTimeout() {
+        var transportFailure = new GenAiIOException("Read failed", new SocketTimeoutException("Read timed out"));
+        when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
+                .thenReturn(CompletableFuture.failedFuture(transportFailure));
+
+        assertAskFailure("Question", ChatServiceException.Kind.TIMEOUT, transportFailure);
+    }
+
+    @Test
+    void classifiesNonQuotaApiErrorAsProviderFailure() {
+        var apiFailure = new ApiException(503, "UNAVAILABLE", "Service unavailable");
+        when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
+                .thenReturn(CompletableFuture.failedFuture(apiFailure));
+
+        assertAskFailure("Question", ChatServiceException.Kind.PROVIDER_FAILURE, apiFailure);
+    }
+
+    @Test
+    void classifiesSynchronousSdkTransportFailureAsProviderFailure() {
+        var transportFailure = new GenAiIOException("Request failed", new IOException("Connection closed"));
+        when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
+                .thenThrow(transportFailure);
+
+        assertAskFailure("Question", ChatServiceException.Kind.PROVIDER_FAILURE, transportFailure);
+    }
+
+    @Test
+    @DisplayName("Propagates an unexpected exception with its original cause")
     void handlesUnexpectedException() {
-        CompletableFuture<GenerateContentResponse> failedFuture = CompletableFuture.failedFuture(new RuntimeException("Network down"));
+        var unexpected = new IllegalStateException("Unexpected state");
 
         when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
-                .thenReturn(failedFuture);
+                .thenReturn(CompletableFuture.failedFuture(unexpected));
 
-        String result = chatService.ask("Fail prompt").join();
-        assertEquals("I encountered an unexpected issue while generating a response. Please try again later.", result);
+        CompletionException failure = assertThrows(CompletionException.class, () -> chatService.ask("Fail prompt").join());
+        assertSame(unexpected, failure.getCause());
     }
 
     @Test
@@ -329,7 +366,7 @@ class GeminiChatServiceTest {
     }
 
     @Test
-    @DisplayName("Returns rate limit friendly message when ApiException message mentions quota")
+    @DisplayName("Classifies quota errors even when they use a status other than HTTP 429")
     void handlesQuotaMentionInApiExceptionMessage() {
         ApiException apiException = new ApiException(403, "RESOURCE_EXHAUSTED", "quota exceeded for quota metric");
         CompletableFuture<GenerateContentResponse> failedFuture = CompletableFuture.failedFuture(apiException);
@@ -337,8 +374,15 @@ class GeminiChatServiceTest {
         when(asyncModels.generateContent(anyString(), anyString(), any(GenerateContentConfig.class)))
                 .thenReturn(failedFuture);
 
-        String result = chatService.ask("Quota prompt").join();
-        assertEquals("I'm receiving too many requests right now. Please wait a moment and try again.", result);
+        assertAskFailure("Quota prompt", ChatServiceException.Kind.RATE_LIMITED, apiException);
+    }
+
+    private ChatServiceException assertAskFailure(String prompt, ChatServiceException.Kind kind, Throwable original) {
+        CompletionException failure = assertThrows(CompletionException.class, () -> chatService.ask(prompt).join());
+        ChatServiceException classified = assertInstanceOf(ChatServiceException.class, failure.getCause());
+        assertEquals(kind, classified.getKind());
+        assertSame(original, classified.getCause());
+        return classified;
     }
 
     @Test

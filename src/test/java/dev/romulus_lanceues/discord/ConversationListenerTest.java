@@ -8,6 +8,7 @@ import dev.romulus_lanceues.util.RateLimiter;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.entities.Mentions;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.MessageReference;
 import net.dv8tion.jda.api.entities.MessageType;
 import net.dv8tion.jda.api.entities.SelfUser;
@@ -110,14 +111,15 @@ class ConversationListenerTest {
         JDA jda = mock(JDA.class);
         SelfUser cloud = mock(SelfUser.class);
         when(cloud.getId()).thenReturn("99");
+        when(cloud.getEffectiveAvatarUrl()).thenReturn("https://cdn.discordapp.com/embed/avatars/0.png");
         when(event.getJDA()).thenReturn(jda);
         when(jda.getSelfUser()).thenReturn(cloud);
         Mentions mentions = mock(Mentions.class);
         when(incoming.getMentions()).thenReturn(mentions);
         when(mentions.isMentioned(cloud, Message.MentionType.USER)).thenReturn(true);
 
-        when(incoming.reply(anyString())).thenAnswer(call -> {
-            String text = call.getArgument(0);
+        when(incoming.replyEmbeds(any(MessageEmbed.class))).thenAnswer(call -> {
+            String text = call.<MessageEmbed>getArgument(0).getDescription();
             MessageCreateAction action = mock(MessageCreateAction.class, RETURNS_SELF);
             actions.add(action);
             when(action.submit()).thenAnswer(send -> {
@@ -198,7 +200,7 @@ class ConversationListenerTest {
 
     @Test
     void chunkFailureReportsDeliveryAndSkipsLaterSendsAndRecording() {
-        chat.response = CompletableFuture.completedFuture("a".repeat(4010));
+        chat.response = CompletableFuture.completedFuture("a".repeat(8202));
         sends.add(new CompletableFuture<>());
         sends.add(new CompletableFuture<>());
         listener.onMessageReceived(event);
@@ -214,7 +216,8 @@ class ConversationListenerTest {
 
     @Test
     void synchronousSendSubmissionFailureIsClassifiedAsDeliveryFailure() {
-        when(incoming.reply("Answer")).thenThrow(new IllegalStateException("Cannot submit"));
+        when(incoming.replyEmbeds(argThat((MessageEmbed embed) -> embed != null
+                && "Answer".equals(embed.getDescription())))).thenThrow(new IllegalStateException("Cannot submit"));
         listener.onMessageReceived(event);
         assertEquals(List.of(ConversationListener.DELIVERY_FAILED), notifications);
         assertEquals(1, session.getTurns().size());
@@ -236,7 +239,8 @@ class ConversationListenerTest {
     @Test
     void notificationSubmissionFailureStillReleasesGuard() {
         chat.response = CompletableFuture.failedFuture(new IllegalStateException("AI unavailable"));
-        when(incoming.reply(ConversationListener.GENERATION_FAILED))
+        when(incoming.replyEmbeds(argThat((MessageEmbed embed) -> embed != null
+                && ConversationListener.GENERATION_FAILED.equals(embed.getDescription()))))
                 .thenThrow(new IllegalStateException("Cannot notify"));
         assertDoesNotThrow(() -> listener.onMessageReceived(event));
         assertReleased();
@@ -268,6 +272,28 @@ class ConversationListenerTest {
             verify(action).mentionRepliedUser(false);
             verify(action).setAllowedMentions(Collections.emptyList());
         }
+    }
+
+    @Test
+    void deliversLongFollowUpAsOrderedEmbedsAndRecordsTheirDescriptions() {
+        String first = "a".repeat(3800);
+        String second = "b".repeat(1500);
+        chat.response = CompletableFuture.completedFuture(first + "\n\n" + second);
+        listener.onMessageReceived(event);
+
+        ArgumentCaptor<MessageEmbed> cards = ArgumentCaptor.forClass(MessageEmbed.class);
+        verify(incoming, times(2)).replyEmbeds(cards.capture());
+        MessageEmbed firstCard = cards.getAllValues().getFirst();
+        MessageEmbed continuation = cards.getAllValues().getLast();
+        assertEquals(first, firstCard.getDescription());
+        assertEquals(0x38BDF8, firstCard.getColorRaw());
+        assertEquals("Cloud", firstCard.getAuthor().getName());
+        assertEquals("https://cdn.discordapp.com/embed/avatars/0.png", firstCard.getAuthor().getIconUrl());
+        assertEquals("Part 1 of 2", firstCard.getFooter().getText());
+        assertEquals(second, continuation.getDescription());
+        assertEquals("Continued", continuation.getTitle());
+        assertEquals("Part 2 of 2", continuation.getFooter().getText());
+        assertEquals(first + "\n" + second, session.getTurns().getLast().content());
     }
 
     @Test
@@ -803,7 +829,7 @@ class ConversationListenerTest {
 
         assertTrue(submitted.isEmpty());
         assertTrue(notifications.isEmpty());
-        verify(incoming, never()).reply(anyString());
+        verify(incoming, never()).replyEmbeds(any(MessageEmbed.class));
         assertEquals(1, session.getTurns().size());
         assertReleased();
         if (replacement != null) {
@@ -816,7 +842,7 @@ class ConversationListenerTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void archiveBetweenChunksStopsRemainingDeliveryAndFailureNotifications(boolean sendFails) {
-        chat.response = CompletableFuture.completedFuture("a".repeat(4010));
+        chat.response = CompletableFuture.completedFuture("a".repeat(8202));
         sends.add(new CompletableFuture<>());
         listener.onMessageReceived(event);
         assertEquals(1, submitted.size());
@@ -1063,7 +1089,7 @@ class ConversationListenerTest {
     private void assertPassiveSilence() {
         assertEquals(0, chat.calls);
         verifyNoInteractions(limiter);
-        verify(incoming, never()).reply(anyString());
+        verify(incoming, never()).replyEmbeds(any(MessageEmbed.class));
         verify(incoming.getChannel(), never()).sendTyping();
         verifyNoInteractions(scheduler);
         assertTrue(notifications.isEmpty());

@@ -2,6 +2,29 @@
 
 Notable changes to Cloud are documented here. Changes awaiting release are listed under **Unreleased**.
 
+## [1.1.0] Response Embeds and Image Previews
+
+### Added
+
+- Answer embeds now preview the first supported image link on its own line in each part. Direct image URLs, Markdown links, and Unsplash photo URLs are supported. The original text stays visible.
+
+### Changed
+
+- `/ask` and conversation replies now use color-coded Discord embeds. `/ask` shows a short version of the question as the title and sends the full prompt to Gemini.
+- Long answers now split at paragraph breaks when possible and show a “Part X of Y” footer on each embed.
+- `/ask` now gives distinct messages for Gemini timeouts, rate limits, and other service failures.
+
+### Fixed
+
+- Long code blocks retain their formatting and language across embeds. Truncation notices appear outside the final code block.
+- Splitting long answers and shortening question titles no longer cuts emoji surrogate pairs in half.
+- `/conversation` now reports thread creation and member addition failures even when Discord's client throws before queuing the request. If the thread already exists, Cloud includes a link to it.
+
+### Tests
+
+- Added coverage for image previews, malformed links, question titles, multipart delivery, and recorded conversation text.
+- Added regression tests for code fences, emoji boundaries, Gemini error classification, and thread setup failures.
+
 ## [1.0.0] Initial Release
 
 ### Added
